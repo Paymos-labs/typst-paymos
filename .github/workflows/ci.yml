@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  typst-matrix:
+    name: Typst ${{ matrix.typst_version }} tests, template, and README
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - typst_version: "0.12.0"
+            sha256: "605130a770ebd59a4a579673079cb913a13e75985231657a71d6239a57539ec3"
+          - typst_version: "0.15.1"
+            sha256: "a6d077d0a95eed5a2eba715b2dae06be954f624ccbf85758a03f389ded33118c"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install and SHA-256 verify Typst ${{ matrix.typst_version }}
+        run: |
+          set -euo pipefail
+          VER="${{ matrix.typst_version }}"
+          EXPECTED_SHA="${{ matrix.sha256 }}"
+          curl -fsSL -o typst.tar.xz \
+            "https://github.com/typst/typst/releases/download/v${VER}/typst-x86_64-unknown-linux-musl.tar.xz"
+          echo "${EXPECTED_SHA}  typst.tar.xz" | sha256sum -c -
+          tar -xf typst.tar.xz
+          sudo install -m 0755 "typst-x86_64-unknown-linux-musl/typst" /usr/local/bin/typst
+          rm -rf typst.tar.xz "typst-x86_64-unknown-linux-musl"
+          typst --version
+
+      - name: Run positive tests, negative panic tests, template init, and README snippets
+        run: |
+          set -euo pipefail
+          DATA_DIR="$(mktemp -d)"
+          OUT_DIR="$(mktemp -d)"
+          PKG_DIR="${DATA_DIR}/typst/packages/preview/paymos-invoice/0.1.0"
+          mkdir -p "$PKG_DIR"
+          cp -r typst.toml LICENSE README.md src template thumbnail.png "$PKG_DIR/"
+
+          echo "=== Positive unit and render tests ==="
+          for f in tests/test-decimal.typ tests/test-validation.typ tests/test-invoice.typ; do
+            echo "Compiling $f..."
+            stderr_file="${OUT_DIR}/$(basename "$f").stderr"
+            XDG_DATA_HOME="$DATA_DIR" typst compile --ignore-system-fonts "$f" "${OUT_DIR}/$(basename "$f" .typ).pdf" 2>"$stderr_file"
+            if [ -s "$stderr_file" ]; then
+              echo "Unexpected warning or stderr output from $f:"
+              cat "$stderr_file"
+              exit 1
+            fi
+          done
+
+          echo "=== Negative compile-time panic tests ==="
+          for f in tests/negative/*.typ; do
+            echo "Expecting compile-time panic for $f..."
+            if XDG_DATA_HOME="$DATA_DIR" typst compile --ignore-system-fonts "$f" "${OUT_DIR}/$(basename "$f" .typ).pdf" 2>"${OUT_DIR}/neg.stderr"; then
+              echo "ERROR: $f unexpectedly succeeded!"
+              exit 1
+            fi
+            grep -q "paymos-invoice:" "${OUT_DIR}/neg.stderr"
+          done
+
+          echo "=== Template init and compile ==="
+          XDG_DATA_HOME="$DATA_DIR" typst init "@preview/paymos-invoice:0.1.0" "${OUT_DIR}/invoice"
+          stderr_file="${OUT_DIR}/template.stderr"
+          XDG_DATA_HOME="$DATA_DIR" typst compile --ignore-system-fonts "${OUT_DIR}/invoice/main.typ" "${OUT_DIR}/invoice/main.pdf" 2>"$stderr_file"
+          if [ -s "$stderr_file" ]; then
+            echo "Unexpected warning compiling initialized template:"
+            cat "$stderr_file"
+            exit 1
+          fi
+
+          echo "=== Compile README typ examples ==="
+          python3 - "$OUT_DIR" <<'PYEOF'
+          import pathlib, re, sys
+          out = pathlib.Path(sys.argv[1])
+          readme = pathlib.Path("README.md").read_text(encoding="utf-8")
+          blocks = re.findall(r"```(?:typ|typst)\n(.*?)```", readme, re.S)
+          assert blocks, "Expected at least one typ example in README.md"
+          for idx, block in enumerate(blocks, 1):
+              (out / f"readme-example-{idx}.typ").write_text(block, encoding="utf-8")
+          print(f"Extracted {len(blocks)} README typ examples.")
+          PYEOF
+          for f in "${OUT_DIR}"/readme-example-*.typ; do
+            echo "Compiling $(basename "$f")..."
+            stderr_file="${f}.stderr"
+            XDG_DATA_HOME="$DATA_DIR" typst compile --ignore-system-fonts "$f" "${f%.typ}.pdf" 2>"$stderr_file"
+            if [ -s "$stderr_file" ]; then
+              echo "Unexpected warning compiling $(basename "$f"):"
+              cat "$stderr_file"
+              exit 1
+            fi
+          done
+
+          rm -rf "$DATA_DIR" "$OUT_DIR"
+
+  package-check:
+    name: Official typst-package-check (clean publish staging)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Stage clean publishable bundle and run typst-package-check
+        run: |
+          set -euo pipefail
+          STAGE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$STAGE_DIR"' EXIT
+          cp -r typst.toml LICENSE README.md src template thumbnail.png "$STAGE_DIR/"
+          docker run --rm -v "${STAGE_DIR}:/data" \
+            ghcr.io/typst/package-check@sha256:e5581765a8fc72565e51078f90b5031a02364eb941744d5965109db28321866f \
+            check --ignore-system-fonts

@@ -1,0 +1,4 @@
+*.pdf
+tests/*.png
+.typst-cache/
+tmp/
